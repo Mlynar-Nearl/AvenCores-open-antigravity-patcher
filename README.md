@@ -14,6 +14,11 @@
 </div>
 
 # 🔑 Open AG Patcher
+
+<p align="center">
+  <a href="README.md">Русский</a> | <a href="README.en.md">English</a> | <a href="README.zh-CN.md">简体中文</a>
+</p>
+
 <p align="center">
   <a href="https://github.com/AvenCores/open-antigravity-patcher"><img src="https://img.shields.io/badge/python-3670A0?style=for-the-badge&logo=python&logoColor=ffdd54" alt="Python"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge" alt="GPL-3.0 License"></a>
@@ -481,7 +486,7 @@ Antigravity Manager (`language_server` или `language_server.exe`) — бэк�
 
 Antigravity CLI — отдельный Go-бинарь (`agy.exe` на Windows, `agy` на Linux/macOS), который показывает косметический экран «Eligibility Check» и формирует ошибку «Account ineligible» по ответу сервера. Поскольку это скомпилированный бинарь (не JS), патчинг выполняется **на уровне машинного кода** по уникальной байтовой сигнатуре под две архитектуры через `MultiGate`: **x86-64** (Windows / Linux x64 / Intel Mac) и **ARM64** (Windows ARM64 / Linux arm64 / Apple Silicon macOS).
 
-Патчер применяет **один гейт** — внешняя проверка перед построением ошибки делает ветку ошибки недостижимой:
+Патчер применяет **два независимых x64-гейта** (начиная с CLI 1.5.x проверка компилируется в двух местах; патч только одного оставляет второй блокирующим) плюс набор ARM64-гейтов — внешняя проверка перед построением ошибки делает ветку ошибки недостижимой:
 
 #### Gate 1 — экран «Eligibility Check»
 
@@ -507,6 +512,24 @@ Antigravity CLI — отдельный Go-бинарь (`agy.exe` на Windows, 
    ```
 2. Патчер заменяет загрузку флага `ldrb w1,[x0,#8]` на `mov w1,#1` (`21 00 80 52`), поэтому существующий `tbnz` всегда выбирает ветку «eligible». `MultiGate` автоматически выбирает x64- или arm64-сигнатуру. Единый строгий ARM64-гейт покрывает оба известных хвоста: классический (`x0`/`x1`/`x2` → `[sp,#0x90]`/`[sp,#0x60]`/`[sp,#0x80]`) и из сборки macOS (`x0`/`x1`/`x2`/`x3` → `[sp,#0x98]`/`[sp,#0x60]`/`[sp,#0x88]`/`[sp,#0x58]`). Начиная с CLI 1.2.7 проверка перекомпилирована без внешнего `cbnz` (`cbz x0` → `ldrb w4,[x0,#8]` → `tbnz w4,#0` → `ldp x4,x5,[x0,#0x48]`) — её покрывает отдельный гейт `eligibility screen off (arm64, w4)` с фиксом `mov w4,#1` (`24 00 80 52`). Плюс в функции экрана есть инлайн-проверка (`cbnz x1` → `cbz x0` → `ldrb w2,[x0,#8]` → `tbnz w2,#0` → `bl`) — её покрывает гейт `eligibility screen off (arm64, w2)` с фиксом `mov w2,#1` (`22 00 80 52`); без него экран `Eligibility check failed:` выживает даже с пропатченным w4. `MultiGate` собирает совпадения **всех** суб-гейтов (`resolve_all`) — в 1.2.7 патчатся оба сайта. Совместимость со свежими билдами автоматически проверяется тестом `test-agy/test_cli_releases.py`, который скачивает все архивы последнего релиза.
 
+#### Gate 2 — OAuth-путь «Account ineligible» (x86-64, CLI 1.5.x)
+
+Начиная с CLI 1.5.x проверка eligibility компилируется **вторично** внутри `handleAuthResult.func1` (OAuth/print-путь). Gate 1 гасит экран, но диалог продолжает блокироваться с `Account ineligible` / `Eligibility check failed:` в логах (`server_oauth.go`, `printmode.go`). Второй гейт найден по xref строки `Account ineligible: %s` (рецепт `test-agy/AGENTS.md`), ровно 1 вхождение в linux-x64 1.5.18:
+
+```asm
+test rax, rax              ; 48 85 c0            <-- auth-результат == nil?
+jne  err_path              ; 0f 85 xx xx xx xx   <-- если != nil → BAD
+test rcx, rcx              ; 48 85 c9            <-- IneligibleInfo == nil?
+je   eligible              ; 0f 84 xx xx xx xx   <-- если nil → GOOD
+cmp byte ptr [rcx+8], 0    ; 80 79 08 00         <-- проверка флага "не блокировать"
+jne  eligible              ; 0f 85 xx xx xx xx   <-- если флаг != 0 → GOOD
+; BAD: построение ошибки
+```
+
+Патчер заменяет `cmp byte ptr [rcx+8], 0` на `test rcx,rcx` + `NOP` (`48 85 c9 90`, смещение +18 от начала сигнатуры). После `je` регистр `rcx` гарантированно не равен нулю, поэтому `jne` всегда уводит в ветку «eligible». Проверено end-to-end на 1.5.18: `agy --print` отвечает, суммарный дифф с оригиналом — 8 байт (по 4 на гейт).
+
+> **Автообновление CLI:** `agy` по умолчанию обновляется в фоне и затирает патч. Запускайте с `AGY_CLI_DISABLE_AUTO_UPDATE=1`, а после ручного обновления применяйте патч заново (при смене формы проверки — рецепт поиска нового гейта в `test-agy/AGENTS.md`).
+
 #### Общие шаги
 3. Перед записью создаётся резервная копия `agy.exe.agybak` (или `agy.agybak` на POSIX). Если существующий бэкап устарел (приложение автообновилось), он автоматически обновляется — stale-копии не хранятся.
 4. На Linux/macOS запись выполняется атомарно: новые байты пишутся во временный файл (`tempfile.mkstemp`, O_EXCL) в той же директории, после `fsync` он переименовывается поверх целевого через `os.replace` с сохранением прав, владельца и группы оригинала. Запущенный `agy` не мешает патчу — ядро продолжает исполнять старый inode, а последующие запуски получают новый бинарь. На Windows запись идёт напрямую в файл.
@@ -519,7 +542,7 @@ Antigravity CLI — отдельный Go-бинарь (`agy.exe` на Windows, 
 - Если сигнатура встречается несколько раз (Go может компилировать одну функцию в нескольких экземплярах), патчер применяет фикс ко **всем** вхождениям — они идентичны на уровне машинного кода.
 - Откат выполняется через **RESTORE → `7`** (Antigravity CLI) восстановлением из `.agybak`.
 
-> **Примечание по платформам:** сигнатуры для x86-64 проверены под Windows и Intel macOS, для ARM64 — под Apple Silicon macOS. Discovery ищет бинарь кроссплатформенно (`PATH`, scoop на Windows, `/usr/local/bin`, `/opt/antigravity/bin`, `~/.local/bin` на POSIX). На Linux бинарь `agy` может быть скомпилирован иначе, и сигнатура может не совпасть — в этом случае патч честно сообщит об этом без модификации файла.
+> **Примечание по платформам:** сигнатуры для x86-64 проверены под Windows и Intel macOS, для ARM64 — под Apple Silicon macOS. Gate 2 (OAuth-путь) проверен на **Linux x64 1.5.18** end-to-end. Discovery ищет бинарь кроссплатформенно (`PATH`, scoop на Windows, `/usr/local/bin`, `/opt/antigravity/bin`, `~/.local/bin` на POSIX). На Linux бинарь `agy` может быть скомпилирован иначе, и сигнатура может не совпасть — в этом случае патч честно сообщит об этом без модификации файла.
 
 ### Патч для расширения Google Antigravity (VS Code)
 
