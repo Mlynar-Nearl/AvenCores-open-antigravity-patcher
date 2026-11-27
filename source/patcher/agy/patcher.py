@@ -171,8 +171,28 @@ CLI_GATE = MultiGate(
     desc="eligibility screen off",
 )
 
+# ---------------------------------------------------------------------------
+# Gate 2 (x64, CLI 1.5.x): вторая проверка в handleAuthResult.func1 —
+# OAuth-путь (server_oauth.go "Account ineligible" / printmode "eligibility
+# check failed"). Компилируется ОТДЕЛЬНО от гейта экрана, поэтому одного
+# CLI_GATE_X64 недостаточно: экран молчит, но диалог блокируется.
+#   test rax,rax ; jne err_path ; test rcx,rcx ; je eligible ;
+#   cmp byte[rcx+8],0 ; jne eligible ; <ineligible builder>
+# rcx здесь — IneligibleInfo; поле +8 — флаг "не блокировать".
+# Фикс повторяет test rcx,rcx (rcx!=0 после je) => ZF=0, jne всегда в eligible.
+# Найдено по xref строки "Account ineligible: %s" (рецепт test-agy/AGENTS.md),
+# ровно 1 вхождение в linux-x64 1.5.18; проверено end-to-end (--print "OK").
+CLI_GATE_X64_AUTH = Gate(
+    rb"\x48\x85\xc0\x0f\x85....\x48\x85\xc9\x0f\x84....\x80\x79\x08\x00\x0f\x85....",
+    rb"\x48\x85\xc0\x0f\x85....\x48\x85\xc9\x0f\x84....\x48\x85\xc9\x90\x0f\x85....",
+    b"\x48\x85\xc9\x90",
+    offset=18,
+    desc="eligibility auth-path off (x64)",
+)
+
 ALL_GATES = [
     (CLI_GATE, "eligibility screen off"),
+    (CLI_GATE_X64_AUTH, "eligibility auth-path off"),
 ]
 
 
